@@ -12,6 +12,43 @@ namespace YoridoriModifiers.MToonToLilToon
     {
         private const string ToolName = "YM MToon to lilToon";
 
+        internal static void ApplyBakeRenderQueues(Material[] sources, Material[] materials)
+        {
+            var ranks = BuildTransparentRanks(sources);
+            foreach (var index in ranks.Keys.ToArray())
+                if (sources[index] == materials[index]) ranks.Remove(index);
+            ReindexTransparentQueues(materials, Enumerable.Range(0, sources.Length).ToArray(), ranks, null);
+        }
+
+        internal static Material BakeMaterial(Material source, MToonToLilToonComponent settings)
+        {
+            var shader = settings.lilToonShader != null ? settings.lilToonShader : Shader.Find("lilToon");
+            if (shader == null) throw new System.InvalidOperationException("lilToon shader was not found.");
+            var report = new ConversionReport();
+            Material converted = null;
+            try
+            {
+                if (!MToonToLilToonMapper.TryConvert(source, shader, settings.globalOverrides, settings.useToonStandardFallback, out converted, report))
+                    throw new System.InvalidOperationException("YM material conversion failed: " + source.name);
+                ApplyMToon10ShadingShiftStrengthMask(source, converted, report);
+                if (source == settings.faceShadowFaceMaterial)
+                {
+                    if (settings.enableFaceShadowTuning)
+                        ApplyFaceShadowMaskSettings(converted, settings.faceShadowSdfTexture, settings.faceShadowMaskType, settings.shadowStrengthMaskLod);
+                    ApplyFaceGlobalExclusionSettings(converted, settings.disableShadowReceiveForFace,
+                        settings.disableRimShadeForFace, settings.disableBacklightStrengthForFace);
+                }
+                if (settings.useToonStandardFallback) ApplyToonStandardFallbackRampToMaterials(new[] { converted });
+                ApplyBacklightExclusionToMouthMaterials(new[] { converted });
+                return converted;
+            }
+            catch
+            {
+                if (converted != null) Object.DestroyImmediate(converted);
+                throw;
+            }
+        }
+
         internal enum ConversionRoute
         {
             Preview,

@@ -20,7 +20,7 @@ VRoid アバターでは、Hierarchy のアバターを右クリックして `Yo
 - Preset は Inspector の Settings をまとめて変更するためだけのものです。
 - ビルド時の処理は Preset ではなく、Settings 内の各オプションと数値を参照して実行します。
 - VRoid標準の揺れボーンが複数セットあるモデルでは、元ボーンセットは全て置き換え対象にします。ただし、このツールが追加するボーンセットは代表1セット分だけです。
-- Inspector上部に、今の設定で増えるRotation Constraint数と、下半身のPhysBone/PhysBoneCollider数の処理前後見積もりを表示します。
+- Inspector の Advanced の直上にある「アバター全体の使用数（推定）」を開くと、適用前後の使用数とモバイル上限を確認できます。初期状態では閉じており、警告は閉じたままでも表示されます。
 
 ## 自動検出
 
@@ -147,18 +147,31 @@ Front-Left、Front-Right、Side-Left、Side-Right、Back-Left、Back-Right の6�
 - `Verbose Log`
   - ビルド時の検出ログを詳しく出力します。
 
-## ビルド順
+## モバイル向けビルド時の動作
 
-NDMFでは `YM Arm Patch` の後、`YM Mesh Trimmer` の前に実行されます。  
-VRCQuestToolsが導入されている場合は、VRCQuestToolsのQuest変換より前に実行されます。
+Android（Quest を含む）と iOS 向けのビルドで、次の動作を選べます。PC 向けビルドと Skirt Refine の Preview には適用しません。
 
-## VRCQuestToolsとの併用
+| 設定 | 動作 |
+| --- | --- |
+| 制限を超える場合は無効（初期値） | 適用後に上限を超え、かつ適用前より増える項目が1つでもあれば、Skirt Refine 全体をスキップします。 |
+| 常に有効 | 上限を超えても警告を出して処理を続行します。 |
+| 常に無効 | 使用数にかかわらず Skirt Refine 全体をスキップします。 |
 
-VRCQuestToolsのQuest変換で `Remove Avatar Dynamics` を有効にしている場合、`YM VRoid Skirt Refine` がビルド時に生成したPhysBoneとPhysBoneColliderもVRCQuestTools側の削除対象になります。
+判定には VRChat SDK のモバイル用上限を使います。対象は PhysBone 数（8）、Affected Transforms（64）、PhysBone Collider 数（16）、Collision Check Count（64）、Constraint 数（150）、Constraint Depth（50）です。Contacts は判定に含みません。
 
-`VQTのKeepリストに追加する` を有効にすると、生成したPhysBoneとPhysBoneColliderをVRCQuestToolsの `PhysBones to Keep` / `PhysBone Colliders to Keep` へビルド時に追加します。VRCQuestToolsへの依存は追加せず、対象アバターにVRCQuestToolsの `AvatarConverterSettings` がある場合だけ動作します。
+上限と同じ値なら実行します。例えば PhysBone 数が 12 → 9 に減る場合は、他の項目に問題がなければ警告を出して実行します。同時に Collision Check Count が 60 → 70 に増える場合はスキップします。
 
-追加後のKeepリスト数がQuestの制限を超える場合や、VRCQuestToolsが見つからない場合は、このオプションは動作しません。
+スキップ時はワンピースとロングコートの両方で、ボーン、ウェイト、PhysBone、Collider、Constraint、床判定を変更せず、アバターのビルドは続行します。処理前からある上限超過は解消されない場合があります。
+
+Inspector はシーン上のアバターの一時コピーで使用数を推定します。別のコンポーネントや衣装を変更した場合は「再計算」で更新できます。ビルド時は、その時点のアバターで改めて判定します。前後に実行されるツールの影響で、Inspector の見積もり、ビルド時の判定、最終的な使用数が異なる場合があります。ビルド時に推定できなかった場合は警告を出し、初期設定ではスキップ、「常に有効」では処理を続行します。
+
+## ビルド順と VRCQuestTools との併用
+
+NDMF では `YM Arm Patch` の後、`YM Mesh Trimmer` の前に実行されます。
+
+VRCQuestTools（VQT）は任意です。アバター直下に `VQT Platform Target Settings` がある場合は PC / Mobile の指定を優先し、Auto または未設定の場合は Unity のビルド先を参照します。
+
+旧「VQTのKeepリストに追加する」は廃止しました。既存のアバターも初期値は「制限を超える場合は無効」です。VQT の設定は書き換えません。VQT の旧形式で Avatar Dynamics の削除を行うと、生成した PhysBone や Collider が削除される場合があります。必要に応じて [VQT の移行ガイド](https://kurotu.github.io/VRCQuestTools/ja/docs/migration-to-v3/) を確認してください。
 
 ## ライセンス
 

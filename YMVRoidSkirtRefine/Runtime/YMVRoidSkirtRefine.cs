@@ -7,6 +7,13 @@ using VRC.SDKBase;
 
 namespace YoridoriModifiers.VRoidSkirtRefine
 {
+    public enum SkirtRefineMobileMode
+    {
+        Auto,
+        Always,
+        Never,
+    }
+
     public enum OnePiecePreset
     {
         ShortSkirtLight,
@@ -307,8 +314,8 @@ namespace YoridoriModifiers.VRoidSkirtRefine
         [Tooltip("Constraint implementation used by this tool.")]
         public SkirtRefineConstraintMode constraintMode = SkirtRefineConstraintMode.VRChatConstraints;
 
-        [Tooltip("Add generated PhysBones and PhysBoneColliders to VRCQuestTools Avatar Dynamics keep lists when available.")]
-        public bool addGeneratedDynamicsToVqtKeepList = false;
+        [Tooltip("On mobile, Auto skips refinement when it causes or worsens a performance limit violation.")]
+        public SkirtRefineMobileMode mobileMode = SkirtRefineMobileMode.Auto;
 
         [Tooltip("Enable verbose build logging.")]
         public bool verboseLog = false;
@@ -381,6 +388,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
 
         private void Reset()
         {
+            mobileMode = SkirtRefineMobileMode.Auto;
             enableOnePieceRefine = false;
             onePiecePreset = OnePiecePreset.ShortSkirtLight;
             enableOnePieceBoneExtension = false;

@@ -41,8 +41,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
         private const float TopologyWeightJaggednessThreshold = 0.01f;
         private const int TopologyWeightDirectionalSearchDepth = 10;
         private const float GeometricTargetSourceMinimumWeight = 0.001f;
-        private const int QuestPhysBoneComponentLimit = 8;
-        private const int QuestPhysBoneColliderLimit = 16;
 
         public override string QualifiedName => QualifiedPluginName;
         public override string DisplayName => ToolName;
@@ -127,7 +125,8 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             {
                 ErrorReport.WithContextObject(component, () =>
                 {
-                    Build(context.AvatarRootObject, component, context);
+                    if (SkirtRefineMobile.ShouldBuild(context.AvatarRootObject, component))
+                        Build(context.AvatarRootObject, component, context);
                 });
             }
             finally
@@ -146,10 +145,16 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 .FirstOrDefault();
         }
 
-        private static List<RefineResult> Build(GameObject avatarRoot, YMVRoidSkirtRefine component, BuildContext context)
+        internal static void BuildDynamicsOnly(GameObject avatarRoot, YMVRoidSkirtRefine component)
+        {
+            Build(avatarRoot, component, null, dynamicsOnly: true);
+        }
+
+        private static List<RefineResult> Build(GameObject avatarRoot, YMVRoidSkirtRefine component,
+            BuildContext context, bool dynamicsOnly = false)
         {
             if (avatarRoot == null || component == null) return new List<RefineResult>();
-            UnpackPrefabInstanceForBuild(avatarRoot, component);
+            if (!dynamicsOnly) UnpackPrefabInstanceForBuild(avatarRoot, component);
             var refineResults = new List<RefineResult>();
 
             var onePieceMatchesLongCoat = component.enableOnePieceRefine && component.onePieceMatchLongCoat;
@@ -158,38 +163,36 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 || (onePieceMatchesLongCoat && !component.enableLongCoatRefine)
                 || (longCoatMatchesOnePiece && !component.enableOnePieceRefine))
             {
-                Debug.LogWarning($"[{ToolName}] Match target is missing. Skirt refine matching skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Match target is missing. Skirt refine matching skipped.");
                 return refineResults;
             }
 
-            CreateSharedFloorSystemIfNeeded(avatarRoot, component);
+            CreateSharedFloorSystemIfNeeded(avatarRoot, component, dynamicsOnly);
 
             if (onePieceMatchesLongCoat)
             {
-                var longCoatResult = BuildLongCoatRefine(avatarRoot, component, context);
+                var longCoatResult = BuildLongCoatRefine(avatarRoot, component, context, dynamicsOnly);
                 refineResults.Add(longCoatResult);
-                MatchOnePieceToLongCoat(avatarRoot, component, longCoatResult, context);
+                MatchOnePieceToLongCoat(avatarRoot, component, longCoatResult, context, dynamicsOnly);
             }
             else if (longCoatMatchesOnePiece)
             {
-                var onePieceResult = BuildOnePieceRefine(avatarRoot, component, context);
+                var onePieceResult = BuildOnePieceRefine(avatarRoot, component, context, dynamicsOnly);
                 refineResults.Add(onePieceResult);
-                MatchLongCoatToOnePiece(avatarRoot, component, onePieceResult, context);
+                MatchLongCoatToOnePiece(avatarRoot, component, onePieceResult, context, dynamicsOnly);
             }
             else
             {
                 if (component.enableOnePieceRefine)
                 {
-                    refineResults.Add(BuildOnePieceRefine(avatarRoot, component, context));
+                    refineResults.Add(BuildOnePieceRefine(avatarRoot, component, context, dynamicsOnly));
                 }
 
                 if (component.enableLongCoatRefine)
                 {
-                    refineResults.Add(BuildLongCoatRefine(avatarRoot, component, context));
+                    refineResults.Add(BuildLongCoatRefine(avatarRoot, component, context, dynamicsOnly));
                 }
             }
-
-            TryAddGeneratedDynamicsToVqtKeepList(avatarRoot, component, refineResults);
 
             if (component.verboseLog)
             {
@@ -201,198 +204,19 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             return refineResults;
         }
 
-        private static void TryAddGeneratedDynamicsToVqtKeepList(
-            GameObject avatarRoot,
-            YMVRoidSkirtRefine component,
-            List<RefineResult> refineResults)
-        {
-            if (avatarRoot == null || component == null || !component.addGeneratedDynamicsToVqtKeepList) return;
-
-            if (!TryFindVqtAvatarConverterSettings(avatarRoot, out var settings))
-            {
-                VerboseWarning(component, "VQT was not found. Generated dynamics were not added to the VQT keep list.");
-                return;
-            }
-
-            var generatedPhysBones = refineResults != null
-                ? refineResults.SelectMany(r => r != null ? r.GeneratedPhysBones : Enumerable.Empty<VRCPhysBone>())
-                    .Where(pb => pb != null)
-                    .Distinct()
-                    .Cast<Component>()
-                    .ToList()
-                : new List<Component>();
-            var generatedColliders = refineResults != null
-                ? refineResults.SelectMany(r => r != null ? r.GeneratedPhysBoneColliders : Enumerable.Empty<VRCPhysBoneColliderBase>())
-                    .Where(c => c != null)
-                    .Distinct()
-                    .Cast<Component>()
-                    .ToList()
-                : new List<Component>();
-            var removedPhysBones = refineResults != null
-                ? refineResults.SelectMany(r => r != null ? r.RemovedPhysBones : Enumerable.Empty<VRCPhysBone>())
-                    .Where(pb => pb != null)
-                    .Distinct()
-                    .Cast<Component>()
-                    .ToList()
-                : new List<Component>();
-            var removedColliders = refineResults != null
-                ? refineResults.SelectMany(r => r != null ? r.RemovedPhysBoneColliders : Enumerable.Empty<VRCPhysBoneColliderBase>())
-                    .Where(c => c != null)
-                    .Distinct()
-                    .Cast<Component>()
-                    .ToList()
-                : new List<Component>();
-
-            var changed = RemoveObjectsFromArrayField(settings, "physBonesToKeep", removedPhysBones);
-            changed |= RemoveObjectsFromArrayField(settings, "physBoneCollidersToKeep", removedColliders);
-
-            var additionalPhysBoneCount = CountMissingArrayItems(settings, "physBonesToKeep", generatedPhysBones);
-            var additionalColliderCount = CountMissingArrayItems(settings, "physBoneCollidersToKeep", generatedColliders);
-            var totalPhysBoneCount = CountObjectArrayField(settings, "physBonesToKeep") + additionalPhysBoneCount;
-            var totalColliderCount = CountObjectArrayField(settings, "physBoneCollidersToKeep") + additionalColliderCount;
-            if (totalPhysBoneCount > QuestPhysBoneComponentLimit || totalColliderCount > QuestPhysBoneColliderLimit)
-            {
-                VerboseWarning(component, "VQT keep list limits would be exceeded. Generated dynamics were not added to the VQT keep list.");
-                return;
-            }
-
-            changed |= AddObjectsToArrayField(settings, "physBonesToKeep", generatedPhysBones);
-            changed |= AddObjectsToArrayField(settings, "physBoneCollidersToKeep", generatedColliders);
-            if (changed && component.verboseLog)
-            {
-                Debug.Log(
-                    $"[{ToolName}] Added generated dynamics to VQT keep list. " +
-                    $"physBones={generatedPhysBones.Count}, colliders={generatedColliders.Count}");
-            }
-        }
-
-        private static bool TryFindVqtAvatarConverterSettings(GameObject avatarRoot, out Component settings)
-        {
-            settings = null;
-            if (avatarRoot == null) return false;
-
-            foreach (var component in avatarRoot.GetComponents<Component>())
-            {
-                if (component == null) continue;
-                if (component.GetType().FullName != "KRT.VRCQuestTools.Components.AvatarConverterSettings") continue;
-                settings = component;
-                return true;
-            }
-
-            return false;
-        }
-
-        private static void VerboseWarning(YMVRoidSkirtRefine component, string message)
-        {
-            if (component == null || !component.verboseLog) return;
-            Debug.LogWarning($"[{ToolName}] {message}", component);
-        }
-
-        private static int CountObjectArrayField(Component component, string fieldName)
-        {
-            if (component == null) return 0;
-            var field = component.GetType().GetField(fieldName);
-            return field != null && field.GetValue(component) is Array array
-                ? array.Cast<object>().OfType<Component>().Count(c => c != null)
-                : 0;
-        }
-
-        private static int CountMissingArrayItems(Component component, string fieldName, List<Component> additions)
-        {
-            if (component == null || additions == null || additions.Count == 0) return 0;
-            var field = component.GetType().GetField(fieldName);
-            if (field == null) return 0;
-
-            var existing = field.GetValue(component) as Array;
-            var existingObjects = existing != null
-                ? existing.Cast<object>().OfType<Component>().ToList()
-                : new List<Component>();
-            return additions.Count(addition => addition != null && !existingObjects.Contains(addition));
-        }
-
-        private static bool AddObjectsToArrayField(Component component, string fieldName, List<Component> additions)
-        {
-            if (component == null || additions == null || additions.Count == 0) return false;
-            var field = component.GetType().GetField(fieldName);
-            if (field == null) return false;
-
-            var elementType = field.FieldType.GetElementType();
-            if (elementType == null) return false;
-
-            var existing = field.GetValue(component) as Array;
-            var objects = existing != null
-                ? existing.Cast<object>().OfType<Component>().Where(c => c != null).Cast<object>().ToList()
-                : new List<object>();
-            var changed = false;
-            foreach (var addition in additions)
-            {
-                if (addition == null || !elementType.IsAssignableFrom(addition.GetType())) continue;
-                if (objects.Contains(addition)) continue;
-                objects.Add(addition);
-                changed = true;
-            }
-
-            if (!changed) return false;
-
-            var next = Array.CreateInstance(elementType, objects.Count);
-            for (var i = 0; i < objects.Count; i++)
-            {
-                next.SetValue(objects[i], i);
-            }
-
-            field.SetValue(component, next);
-            EditorUtility.SetDirty(component);
-            return true;
-        }
-
-        private static bool RemoveObjectsFromArrayField(Component component, string fieldName, List<Component> removals)
-        {
-            if (component == null) return false;
-            var field = component.GetType().GetField(fieldName);
-            if (field == null) return false;
-
-            var elementType = field.FieldType.GetElementType();
-            if (elementType == null) return false;
-
-            var existing = field.GetValue(component) as Array;
-            if (existing == null) return false;
-
-            var removalSet = removals != null
-                ? new HashSet<Component>(removals.Where(c => c != null))
-                : new HashSet<Component>();
-            var objects = existing
-                .Cast<object>()
-                .OfType<Component>()
-                .Where(c => c != null && !removalSet.Contains(c))
-                .Cast<object>()
-                .ToList();
-
-            if (objects.Count == existing.Length) return false;
-
-            var next = Array.CreateInstance(elementType, objects.Count);
-            for (var i = 0; i < objects.Count; i++)
-            {
-                next.SetValue(objects[i], i);
-            }
-
-            field.SetValue(component, next);
-            EditorUtility.SetDirty(component);
-            return true;
-        }
-
-        private static RefineResult BuildOnePieceRefine(GameObject avatarRoot, YMVRoidSkirtRefine component, BuildContext context)
+        private static RefineResult BuildOnePieceRefine(GameObject avatarRoot, YMVRoidSkirtRefine component, BuildContext context, bool dynamicsOnly)
         {
             var animator = avatarRoot.GetComponentInChildren<Animator>(true);
             if (animator == null)
             {
-                Debug.LogWarning($"[{ToolName}] Humanoid Animator not found. One-piece refine skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Humanoid Animator not found. One-piece refine skipped.");
                 return RefineResult.Empty;
             }
 
             var hips = animator.GetBoneTransform(HumanBodyBones.Hips);
             if (hips == null)
             {
-                Debug.LogWarning($"[{ToolName}] Hips bone not found. One-piece refine skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Hips bone not found. One-piece refine skipped.");
                 return RefineResult.Empty;
             }
 
@@ -403,7 +227,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 .ToList();
             if (sourceGroups.Count == 0)
             {
-                Debug.LogWarning($"[{ToolName}] One-piece skirt bones are not assigned. One-piece refine skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] One-piece skirt bones are not assigned. One-piece refine skipped.");
                 return RefineResult.Empty;
             }
 
@@ -418,7 +242,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             var chainReweightInfos = new List<ChainReweightInfo>();
             var processedChains = new List<LongCoatProcessedChain>();
             var generatedPhysBones = new List<VRCPhysBone>();
-            var removedPhysBones = new List<VRCPhysBone>();
 
             var chainsToDelete = new List<OnePieceChain>();
             foreach (var group in sourceGroups)
@@ -428,7 +251,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
 
                 AddManagementBoneRebinds(group.AllChains, chain.SwingRoot, oldToNewBoneMap);
                 var sourcePhysBones = FindSourcePhysBones(avatarRoot, group.AllChains);
-                removedPhysBones.AddRange(sourcePhysBones);
                 RemovePhysBones(sourcePhysBones);
                 var hierarchyParent = GetOnePieceHierarchyParent(
                     chain,
@@ -483,15 +305,11 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                     component.verboseLog);
             }
 
-            var vqtSettings = GetVqtSettingsForKeepList(avatarRoot, component);
-            var removedPhysBoneColliders = new List<VRCPhysBoneColliderBase>();
             var onePieceColliders = CreateLegCapsuleColliders(
                 animator,
                 component.onePieceUseUpperLegColliders,
                 component.onePieceUseLowerLegColliders,
-                component.verboseLog,
-                vqtSettings,
-                removedPhysBoneColliders);
+                component.verboseLog);
             AddSharedFloorCollider(
                 avatarRoot,
                 onePieceColliders,
@@ -500,7 +318,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 || (component.longCoatMatchOnePiece && component.longCoatUseFloorCollider),
                 component.verboseLog);
 
-            RebindDeletedManagementBones(avatarRoot, oldToNewBoneMap, component.verboseLog);
+            if (!dynamicsOnly) RebindDeletedManagementBones(avatarRoot, oldToNewBoneMap, component.verboseLog);
             ReweightSkirtVertices(
                 avatarRoot,
                 chainReweightInfos,
@@ -510,7 +328,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 0.0f,
                 component,
                 false,
-                context);
+                context, dynamicsOnly);
             DeleteSourceChains(chainsToDelete);
 
             if (component.onePieceEnableTwoHandedGrabbing)
@@ -572,7 +390,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 Debug.Log($"[{ToolName}] One-piece refine finished. chains={sourceGroups.Count}, root={GetPath(unifiedRoot)}");
             }
 
-            return new RefineResult(RefineKind.OnePiece, processedChains, generatedPhysBones, onePieceColliders, removedPhysBones, removedPhysBoneColliders);
+            return new RefineResult(RefineKind.OnePiece, processedChains, generatedPhysBones);
         }
 
         private static void UnpackPrefabInstanceForBuild(GameObject avatarRoot, YMVRoidSkirtRefine component)
@@ -600,11 +418,11 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             return result;
         }
 
-        private static void MatchOnePieceToLongCoat(GameObject avatarRoot, YMVRoidSkirtRefine component, RefineResult longCoatResult, BuildContext context)
+        private static void MatchOnePieceToLongCoat(GameObject avatarRoot, YMVRoidSkirtRefine component, RefineResult longCoatResult, BuildContext context, bool dynamicsOnly)
         {
             if (avatarRoot == null || component == null || longCoatResult == null || longCoatResult.IsEmpty)
             {
-                Debug.LogWarning($"[{ToolName}] Long coat match target was not found. One-piece match skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Long coat match target was not found. One-piece match skipped.");
                 return;
             }
 
@@ -630,14 +448,14 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 0.0f,
                 component,
                 false,
-                context);
+                context, dynamicsOnly);
         }
 
-        private static void MatchLongCoatToOnePiece(GameObject avatarRoot, YMVRoidSkirtRefine component, RefineResult onePieceResult, BuildContext context)
+        private static void MatchLongCoatToOnePiece(GameObject avatarRoot, YMVRoidSkirtRefine component, RefineResult onePieceResult, BuildContext context, bool dynamicsOnly)
         {
             if (avatarRoot == null || component == null || onePieceResult == null || onePieceResult.IsEmpty)
             {
-                Debug.LogWarning($"[{ToolName}] One-piece match target was not found. Long coat match skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] One-piece match target was not found. Long coat match skipped.");
                 return;
             }
 
@@ -663,7 +481,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 component.longCoatSpineWeightReduction,
                 component,
                 true,
-                context);
+                context, dynamicsOnly);
         }
 
         private static void MatchChainsToTarget(
@@ -679,14 +497,14 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             float spineWeightReduction,
             YMVRoidSkirtRefine component,
             bool allowCoverageAboveFirstBone,
-            BuildContext context)
+            BuildContext context, bool dynamicsOnly)
         {
             if (avatarRoot == null || sourceChains == null || sourceChains.Count == 0 || targetResult == null || targetResult.IsEmpty) return;
 
             var targetBoneChains = targetResult.GetFinalBoneChains();
             if (targetBoneChains.Count == 0)
             {
-                Debug.LogWarning($"[{ToolName}] Matching target bones were not found. Skirt refine matching skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Matching target bones were not found. Skirt refine matching skipped.");
                 return;
             }
 
@@ -707,7 +525,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             sourceBones = sourceBones.Distinct().ToList();
             if (sourceBones.Count == 0)
             {
-                Debug.LogWarning($"[{ToolName}] Matching chains were not found. Skirt refine matching skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Matching chains were not found. Skirt refine matching skipped.");
                 return;
             }
 
@@ -720,7 +538,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 targetBoneChains,
                 sharedSourceBones);
 
-            ReweightSkirtVertices(avatarRoot, chainReweightInfos, hipBone, hipWeightReduction, spineBone, spineWeightReduction, component, allowCoverageAboveFirstBone, context);
+            ReweightSkirtVertices(avatarRoot, chainReweightInfos, hipBone, hipWeightReduction, spineBone, spineWeightReduction, component, allowCoverageAboveFirstBone, context, dynamicsOnly);
             foreach (var chain in chainsToDelete
                          .Where(c => c != null && c.SwingRoot != null)
                          .GroupBy(c => c.SwingRoot)
@@ -925,19 +743,19 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             return string.Empty;
         }
 
-        private static RefineResult BuildLongCoatRefine(GameObject avatarRoot, YMVRoidSkirtRefine component, BuildContext context)
+        private static RefineResult BuildLongCoatRefine(GameObject avatarRoot, YMVRoidSkirtRefine component, BuildContext context, bool dynamicsOnly)
         {
             var animator = avatarRoot.GetComponentInChildren<Animator>(true);
             if (animator == null)
             {
-                Debug.LogWarning($"[{ToolName}] Humanoid Animator not found. Long coat refine skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Humanoid Animator not found. Long coat refine skipped.");
                 return RefineResult.Empty;
             }
 
             var hips = animator.GetBoneTransform(HumanBodyBones.Hips);
             if (hips == null)
             {
-                Debug.LogWarning($"[{ToolName}] Hips bone not found. Long coat refine skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Hips bone not found. Long coat refine skipped.");
                 return RefineResult.Empty;
             }
 
@@ -948,7 +766,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 .ToList();
             if (sourceGroups.Count == 0)
             {
-                Debug.LogWarning($"[{ToolName}] Long coat skirt bones are not assigned. Long coat refine skipped.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] Long coat skirt bones are not assigned. Long coat refine skipped.");
                 return RefineResult.Empty;
             }
 
@@ -964,7 +782,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             var originalChainsToDelete = new List<List<Transform>>();
             var chainsToDelete = new List<OnePieceChain>();
             var generatedPhysBones = new List<VRCPhysBone>();
-            var removedPhysBones = new List<VRCPhysBone>();
 
             foreach (var group in sourceGroups)
             {
@@ -972,7 +789,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 if (chain.SwingRoot == null) continue;
 
                 var sourcePhysBones = FindSourcePhysBones(avatarRoot, group.AllChains);
-                removedPhysBones.AddRange(sourcePhysBones);
                 RemovePhysBones(sourcePhysBones);
 
                 List<Transform> finalBones;
@@ -1045,15 +861,11 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 }
             }
 
-            var vqtSettings = GetVqtSettingsForKeepList(avatarRoot, component);
-            var removedPhysBoneColliders = new List<VRCPhysBoneColliderBase>();
             var longCoatColliders = CreateLegCapsuleColliders(
                 animator,
                 component.longCoatUseUpperLegColliders,
                 component.longCoatUseLowerLegColliders,
-                component.verboseLog,
-                vqtSettings,
-                removedPhysBoneColliders);
+                component.verboseLog);
             AddSharedFloorCollider(
                 avatarRoot,
                 longCoatColliders,
@@ -1102,7 +914,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 component.longCoatSpineWeightReduction,
                 component,
                 true,
-                context);
+                context, dynamicsOnly);
             foreach (var originalChain in originalChainsToDelete)
             {
                 DeleteOriginalChainBones(originalChain);
@@ -1144,7 +956,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                     $"unifiedRoot={GetPath(unifiedRoot)}");
             }
 
-            return new RefineResult(RefineKind.LongCoat, processedChains, generatedPhysBones, longCoatColliders, removedPhysBones, removedPhysBoneColliders);
+            return new RefineResult(RefineKind.LongCoat, processedChains, generatedPhysBones);
         }
 
         private static List<OnePieceChain> DetectLongCoatChains(SkirtRefineBoneTargets targets)
@@ -2101,9 +1913,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             Animator animator,
             bool includeUpperLeg,
             bool includeLowerLeg,
-            bool verboseLog,
-            Component vqtSettings,
-            List<VRCPhysBoneColliderBase> removedColliders)
+            bool verboseLog)
         {
             var colliders = new List<VRCPhysBoneColliderBase>();
             if (animator == null) return colliders;
@@ -2115,10 +1925,10 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             var leftFoot = animator.GetBoneTransform(HumanBodyBones.LeftFoot);
             var rightFoot = animator.GetBoneTransform(HumanBodyBones.RightFoot);
 
-            RemoveExistingLegColliders(leftUpperLeg, verboseLog, vqtSettings, removedColliders);
-            RemoveExistingLegColliders(rightUpperLeg, verboseLog, vqtSettings, removedColliders);
-            RemoveExistingLegColliders(leftLowerLeg, verboseLog, vqtSettings, removedColliders);
-            RemoveExistingLegColliders(rightLowerLeg, verboseLog, vqtSettings, removedColliders);
+            RemoveExistingLegColliders(leftUpperLeg, verboseLog);
+            RemoveExistingLegColliders(rightUpperLeg, verboseLog);
+            RemoveExistingLegColliders(leftLowerLeg, verboseLog);
+            RemoveExistingLegColliders(rightLowerLeg, verboseLog);
 
             if (includeUpperLeg)
             {
@@ -2191,7 +2001,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             }
         }
 
-        private static void CreateSharedFloorSystemIfNeeded(GameObject avatarRoot, YMVRoidSkirtRefine component)
+        private static void CreateSharedFloorSystemIfNeeded(GameObject avatarRoot, YMVRoidSkirtRefine component, bool dynamicsOnly)
         {
             if (avatarRoot == null || component == null) return;
             var enabled = (component.enableOnePieceRefine && component.onePieceUseFloorCollider)
@@ -2203,7 +2013,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             var rightLowerLeg = animator != null ? animator.GetBoneTransform(HumanBodyBones.RightLowerLeg) : null;
             if (leftLowerLeg == null || rightLowerLeg == null)
             {
-                Debug.LogWarning($"[{ToolName}] LowerLeg_L/R were not found. Shared floor system was not generated.");
+                if (!dynamicsOnly) Debug.LogWarning($"[{ToolName}] LowerLeg_L/R were not found. Shared floor system was not generated.");
                 return;
             }
 
@@ -2349,9 +2159,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
 
         private static void RemoveExistingLegColliders(
             Transform leg,
-            bool verboseLog,
-            Component vqtSettings,
-            List<VRCPhysBoneColliderBase> removedColliders)
+            bool verboseLog)
         {
             if (leg == null) return;
 
@@ -2360,12 +2168,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                     && !collider.name.StartsWith("YM_VRoidSkirtRefine_", StringComparison.Ordinal))
                 .ToList();
             if (colliders.Count == 0) return;
-
-            RemoveObjectsFromArrayField(
-                vqtSettings,
-                "physBoneCollidersToKeep",
-                colliders.Cast<Component>().ToList());
-            if (removedColliders != null) removedColliders.AddRange(colliders);
 
             foreach (var collider in colliders)
             {
@@ -2379,12 +2181,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                     Object.DestroyImmediate(collider.gameObject);
                 }
             }
-        }
-
-        private static Component GetVqtSettingsForKeepList(GameObject avatarRoot, YMVRoidSkirtRefine component)
-        {
-            if (avatarRoot == null || component == null || !component.addGeneratedDynamicsToVqtKeepList) return null;
-            return TryFindVqtAvatarConverterSettings(avatarRoot, out var settings) ? settings : null;
         }
 
         private static Vector3 EstimateAverageEndpointPosition(List<LongCoatProcessedChain> processedChains)
@@ -2911,8 +2707,9 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             float spineWeightReduction,
             YMVRoidSkirtRefine component,
             bool allowCoverageAboveFirstBone,
-            BuildContext context)
+            BuildContext context, bool dynamicsOnly)
         {
+            if (dynamicsOnly) return;
             if (component != null && component.useGeometricSkirtWeights)
             {
                 ReweightSkirtVerticesGeometric(
@@ -5529,39 +5326,24 @@ namespace YoridoriModifiers.VRoidSkirtRefine
 
         private sealed class RefineResult
         {
-            public static readonly RefineResult Empty = new RefineResult(RefineKind.Unknown, null, null, null, null, null);
+            public static readonly RefineResult Empty = new RefineResult(RefineKind.Unknown, null, null);
 
             private readonly Dictionary<string, List<Transform>> finalBonesByLabel;
             public readonly RefineKind Kind;
             public readonly List<VRCPhysBone> GeneratedPhysBones;
-            public readonly List<VRCPhysBoneColliderBase> GeneratedPhysBoneColliders;
-            public readonly List<VRCPhysBone> RemovedPhysBones;
-            public readonly List<VRCPhysBoneColliderBase> RemovedPhysBoneColliders;
 
             public bool IsEmpty => finalBonesByLabel.Count == 0;
 
             public RefineResult(
                 RefineKind kind,
                 List<LongCoatProcessedChain> chains,
-                List<VRCPhysBone> generatedPhysBones,
-                List<VRCPhysBoneColliderBase> generatedPhysBoneColliders,
-                List<VRCPhysBone> removedPhysBones,
-                List<VRCPhysBoneColliderBase> removedPhysBoneColliders)
+                List<VRCPhysBone> generatedPhysBones)
             {
                 finalBonesByLabel = new Dictionary<string, List<Transform>>(StringComparer.OrdinalIgnoreCase);
                 Kind = kind;
                 GeneratedPhysBones = generatedPhysBones != null
                     ? generatedPhysBones.Where(pb => pb != null).Distinct().ToList()
                     : new List<VRCPhysBone>();
-                GeneratedPhysBoneColliders = generatedPhysBoneColliders != null
-                    ? generatedPhysBoneColliders.Where(c => c != null).Distinct().ToList()
-                    : new List<VRCPhysBoneColliderBase>();
-                RemovedPhysBones = removedPhysBones != null
-                    ? removedPhysBones.Where(pb => pb != null).Distinct().ToList()
-                    : new List<VRCPhysBone>();
-                RemovedPhysBoneColliders = removedPhysBoneColliders != null
-                    ? removedPhysBoneColliders.Where(c => c != null).Distinct().ToList()
-                    : new List<VRCPhysBoneColliderBase>();
                 if (chains == null) return;
 
                 foreach (var chain in chains)

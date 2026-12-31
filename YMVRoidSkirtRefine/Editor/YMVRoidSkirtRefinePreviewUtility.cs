@@ -556,7 +556,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             public bool longCoatUseFloorCollider;
             public PhysBoneSnapshot longCoatPhysBone;
             public SkirtRefineConstraintMode constraintMode;
-            public bool addGeneratedDynamicsToVqtKeepList;
+            public SkirtRefineMobileMode mobileMode;
             public bool verboseLog;
 
             public static PreviewSnapshot From(YMVRoidSkirtRefine source, Transform avatarRoot = null)
@@ -605,7 +605,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                     longCoatUseFloorCollider = source.longCoatUseFloorCollider,
                     longCoatPhysBone = PhysBoneSnapshot.From(source.longCoatPhysBone),
                     constraintMode = source.constraintMode,
-                    addGeneratedDynamicsToVqtKeepList = source.addGeneratedDynamicsToVqtKeepList,
+                    mobileMode = source.mobileMode,
                     verboseLog = source.verboseLog
                 };
             }
@@ -652,7 +652,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 target.longCoatUseFloorCollider = longCoatUseFloorCollider;
                 longCoatPhysBone?.ApplyTo(target.longCoatPhysBone);
                 target.constraintMode = constraintMode;
-                target.addGeneratedDynamicsToVqtKeepList = addGeneratedDynamicsToVqtKeepList;
+                target.mobileMode = mobileMode;
                 target.verboseLog = verboseLog;
             }
 

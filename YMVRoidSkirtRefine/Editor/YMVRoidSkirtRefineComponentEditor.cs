@@ -5,7 +5,6 @@ using UnityEditor;
 using UnityEngine;
 using VRC.Dynamics;
 using VRC.SDK3.Avatars.Components;
-using VRC.SDK3.Dynamics.PhysBone.Components;
 using YoridoriModifiers.Core.Editor;
 
 namespace YoridoriModifiers.VRoidSkirtRefine
@@ -29,14 +28,9 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             BackRight
         }
 
-        private sealed class DynamicsUsageEstimate
-        {
-            public int SourcePhysBones;
-            public int GeneratedPhysBones;
-            public int SourcePhysBoneColliders;
-            public int GeneratedPhysBoneColliders;
-            public int GeneratedRotationConstraints;
-        }
+        private SkirtRefineMobile.Metric[] mobileEstimate;
+        private string estimateError;
+        private double estimateDue;
 
         private static readonly string[] ConstraintModeJa =
         {
@@ -55,8 +49,6 @@ namespace YoridoriModifiers.VRoidSkirtRefine
         private const string PrefKeyOnePieceSettingsFoldout = "YMVRoidSkirtRefineComponentEditor.OnePieceSettingsFoldout";
         private const string PrefKeyLongCoatSettingsFoldout = "YMVRoidSkirtRefineComponentEditor.LongCoatSettingsFoldout";
         private const float SettingsLabelWidth = 190.0f;
-        private const int QuestPhysBoneComponentLimit = 8;
-        private const int QuestPhysBoneColliderLimit = 16;
 
         private static readonly GUIContent[] OnePiecePresetLabelsJa =
         {
@@ -121,10 +113,11 @@ namespace YoridoriModifiers.VRoidSkirtRefine
         private SerializedProperty longCoatUseFloorColliderProp;
         private SerializedProperty longCoatPhysBoneProp;
         private SerializedProperty constraintModeProp;
-        private SerializedProperty addGeneratedDynamicsToVqtKeepListProp;
+        private SerializedProperty mobileModeProp;
         private SerializedProperty verboseLogProp;
 
         private Language language;
+        private bool mobileEstimateFoldout;
         private bool advancedFoldout;
         private bool onePieceSettingsFoldout;
         private bool longCoatSettingsFoldout;
@@ -176,7 +169,7 @@ namespace YoridoriModifiers.VRoidSkirtRefine
             longCoatUseFloorColliderProp = serializedObject.FindProperty("longCoatUseFloorCollider");
             longCoatPhysBoneProp = serializedObject.FindProperty("longCoatPhysBone");
             constraintModeProp = serializedObject.FindProperty("constraintMode");
-            addGeneratedDynamicsToVqtKeepListProp = serializedObject.FindProperty("addGeneratedDynamicsToVqtKeepList");
+            mobileModeProp = serializedObject.FindProperty("mobileMode");
             verboseLogProp = serializedObject.FindProperty("verboseLog");
 
             language = (Language)EditorPrefs.GetInt(PrefKeyLanguage, 0);
@@ -190,6 +183,14 @@ namespace YoridoriModifiers.VRoidSkirtRefine
 
             SceneIconUtility.HideComponentIcon<YMVRoidSkirtRefine>();
             AutoDetectBonesAndAutoEnableIfNeeded((YMVRoidSkirtRefine)target);
+            Undo.undoRedoPerformed += ScheduleEstimate;
+            ScheduleEstimate();
+        }
+
+        private void OnDisable()
+        {
+            Undo.undoRedoPerformed -= ScheduleEstimate;
+            EditorApplication.update -= RefreshEstimate;
         }
 
         public override void OnInspectorGUI()
@@ -217,23 +218,26 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 }
                 EditorGUILayout.Space(4);
 
-                DrawDynamicsUsageAndVqtKeepList(component, isPreviewing);
-                EditorGUILayout.Space(12);
-
                 EditorGUI.BeginChangeCheck();
                 DrawOnePieceSection(isPreviewing);
                 EditorGUILayout.Space(6);
                 DrawLongCoatSection(isPreviewing);
-                EditorGUILayout.Space(4);
-                DrawAdvancedSection(isPreviewing);
                 changed = EditorGUI.EndChangeCheck();
+
+                EditorGUILayout.Space(6);
+                DrawMobileSettings(component, isPreviewing);
+                EditorGUILayout.Space(4);
+
+                EditorGUI.BeginChangeCheck();
+                DrawAdvancedSection(isPreviewing);
+                changed |= EditorGUI.EndChangeCheck();
             }
             finally
             {
                 EditorGUIUtility.labelWidth = previousLabelWidth;
             }
 
-            serializedObject.ApplyModifiedProperties();
+            if (serializedObject.ApplyModifiedProperties() || changed) ScheduleEstimate();
 
             if (changed)
             {
@@ -345,332 +349,114 @@ namespace YoridoriModifiers.VRoidSkirtRefine
                 MessageType.Warning);
         }
 
-        private void DrawDynamicsUsageAndVqtKeepList(YMVRoidSkirtRefine component, bool isPreviewing)
+        // Run once after editing settles, never while drawing the Inspector or dragging a slider.
+        private void ScheduleEstimate()
         {
-            var avatarRoot = component != null ? PreviewCoordinator.FindAvatarRoot(component.gameObject) : null;
-            DynamicsUsageEstimate estimate = null;
-            if (!isPreviewing)
-            {
-                estimate = EstimateDynamicsUsage(component, avatarRoot);
-                var anyRefineEnabled = component != null && (component.enableOnePieceRefine || component.enableLongCoatRefine);
-                var message = string.Join(
-                    "\n",
-                    T("今の設定で増える Rotation Constraint 数", "Rotation Constraints added by current settings") + $": {estimate.GeneratedRotationConstraints}",
-                    T("スカート関連の PhysBone コンポーネント数", "Skirt-related PhysBone components") + $": {FormatDynamicsChange(estimate.SourcePhysBones, estimate.GeneratedPhysBones, anyRefineEnabled)}",
-                    T("スカート関連の PhysBone コライダー数", "Skirt-related PhysBone colliders") + $": {FormatDynamicsChange(estimate.SourcePhysBoneColliders, estimate.GeneratedPhysBoneColliders, anyRefineEnabled)}");
-                EditorGUILayout.HelpBox(message, MessageType.Info);
-            }
+            estimateDue = EditorApplication.timeSinceStartup + 0.3;
+            EditorApplication.update -= RefreshEstimate;
+            EditorApplication.update += RefreshEstimate;
+        }
 
+        private void RefreshEstimate()
+        {
+            if (EditorApplication.timeSinceStartup < estimateDue || GUIUtility.hotControl != 0) return;
+            EditorApplication.update -= RefreshEstimate;
+            if (!this || !target || EditorApplication.isPlayingOrWillChangePlaymode) return;
+
+            var component = (YMVRoidSkirtRefine)target;
+            var root = PreviewCoordinator.FindAvatarRoot(component.gameObject);
+            mobileEstimate = null;
+            estimateError = null;
+            try
+            {
+                if (root && (component.enableOnePieceRefine || component.enableLongCoatRefine))
+                    mobileEstimate = SkirtRefineMobile.Estimate(root, component);
+            }
+            catch (Exception e)
+            {
+                estimateError = e.Message;
+            }
+            Repaint();
+        }
+
+        private void DrawMobileSettings(YMVRoidSkirtRefine component, bool isPreviewing)
+        {
+            EditorGUILayout.LabelField(T("モバイル向けビルド時の動作", "Mobile build behavior"), EditorStyles.boldLabel);
+            using var indent = new EditorGUI.IndentLevelScope();
             using (new EditorGUI.DisabledScope(isPreviewing))
             {
-                EditorGUILayout.PropertyField(
-                    addGeneratedDynamicsToVqtKeepListProp,
-                    TT(
-                        "VQTのKeepリストに追加する",
-                        "VRCQuestToolsのAvatar Dynamics削除を使う場合に、このツールが生成したPhysBoneとPhysBoneColliderをKeepリストへ追加します。",
-                        "Add to VQT Keep List",
-                        "Adds generated PhysBones and PhysBoneColliders to VRCQuestTools Avatar Dynamics keep lists."));
-            }
-
-            if (isPreviewing || !addGeneratedDynamicsToVqtKeepListProp.boolValue) return;
-
-            if (!TryGetVqtKeepListStatus(component, avatarRoot, estimate, out var statusMessage))
-            {
-                EditorGUILayout.HelpBox(statusMessage, MessageType.Warning);
-            }
-        }
-
-        private string FormatDynamicsChange(int source, int generated, bool anyRefineEnabled)
-        {
-            return !anyRefineEnabled && source == generated
-                ? T("増減なし", "No change")
-                : $"{source} \u2192 {generated}";
-        }
-
-        private static DynamicsUsageEstimate EstimateDynamicsUsage(YMVRoidSkirtRefine component, GameObject avatarRoot)
-        {
-            var estimate = new DynamicsUsageEstimate();
-            if (component == null) return estimate;
-
-            var onePieceMatchesLongCoat = component.enableOnePieceRefine && component.onePieceMatchLongCoat;
-            var longCoatMatchesOnePiece = component.enableLongCoatRefine && component.longCoatMatchOnePiece;
-            if ((onePieceMatchesLongCoat && longCoatMatchesOnePiece)
-                || (onePieceMatchesLongCoat && !component.enableLongCoatRefine)
-                || (longCoatMatchesOnePiece && !component.enableOnePieceRefine))
-            {
-                return estimate;
-            }
-
-            var buildsOnePiece = component.enableOnePieceRefine && !onePieceMatchesLongCoat;
-            var buildsLongCoat = component.enableLongCoatRefine && !longCoatMatchesOnePiece;
-            estimate.SourcePhysBones = CollectSkirtRelatedSourcePhysBones(
-                component,
-                component.enableOnePieceRefine,
-                component.enableLongCoatRefine).Count;
-            if (buildsOnePiece || buildsLongCoat)
-            {
-                estimate.SourcePhysBoneColliders = CollectExistingLegPhysBoneColliders(avatarRoot).Count;
-            }
-
-            if (onePieceMatchesLongCoat)
-            {
-                AddLongCoatGeneratedDynamics(component, estimate);
-            }
-            else if (longCoatMatchesOnePiece)
-            {
-                AddOnePieceGeneratedDynamics(component, estimate);
-            }
-            else
-            {
-                if (component.enableOnePieceRefine) AddOnePieceGeneratedDynamics(component, estimate);
-                if (component.enableLongCoatRefine) AddLongCoatGeneratedDynamics(component, estimate);
-            }
-
-            if ((component.enableOnePieceRefine && component.onePieceUseFloorCollider)
-                || (component.enableLongCoatRefine && component.longCoatUseFloorCollider))
-            {
-                estimate.GeneratedPhysBoneColliders += 1;
-            }
-
-            return estimate;
-        }
-
-        private static HashSet<VRCPhysBone> CollectSkirtRelatedSourcePhysBones(
-            YMVRoidSkirtRefine component,
-            bool includeOnePiece,
-            bool includeLongCoat)
-        {
-            var physBones = new HashSet<VRCPhysBone>();
-            if (component == null) return physBones;
-
-            if (includeOnePiece) AddPhysBonesFromTargets(physBones, component.onePieceBones, false);
-            if (includeLongCoat) AddPhysBonesFromTargets(physBones, component.longCoatBones, true);
-            return physBones;
-        }
-
-        private static void AddPhysBonesFromTargets(
-            HashSet<VRCPhysBone> physBones,
-            SkirtRefineBoneTargets targets,
-            bool longCoat)
-        {
-            if (physBones == null || targets == null) return;
-
-            AddPhysBonesFromTarget(physBones, targets.frontLeft, longCoat ? "L_CoatSkirtFront" : "L_SkirtFront");
-            AddPhysBonesFromTarget(physBones, targets.frontRight, longCoat ? "R_CoatSkirtFront" : "R_SkirtFront");
-            AddPhysBonesFromTarget(physBones, targets.sideLeft, longCoat ? "L_CoatSkirtSide" : "L_SkirtSide");
-            AddPhysBonesFromTarget(physBones, targets.sideRight, longCoat ? "R_CoatSkirtSide" : "R_SkirtSide");
-            AddPhysBonesFromTarget(physBones, targets.backLeft, longCoat ? "L_CoatSkirtBack" : "L_SkirtBack");
-            AddPhysBonesFromTarget(physBones, targets.backRight, longCoat ? "R_CoatSkirtBack" : "R_SkirtBack");
-        }
-
-        private static void AddPhysBonesFromTarget(
-            HashSet<VRCPhysBone> physBones,
-            Transform target,
-            string partialName)
-        {
-            if (physBones == null || target == null) return;
-
-            if (!string.IsNullOrEmpty(partialName)
-                && target.name.IndexOf(partialName, StringComparison.OrdinalIgnoreCase) < 0)
-            {
-                var descendant = FindDescendantByPartialName(target, partialName);
-                if (descendant != null) target = descendant;
-            }
-
-            foreach (var physBone in target.GetComponentsInChildren<VRCPhysBone>(true))
-            {
-                if (physBone != null) physBones.Add(physBone);
-            }
-        }
-
-        private static void AddOnePieceGeneratedDynamics(YMVRoidSkirtRefine component, DynamicsUsageEstimate estimate)
-        {
-            estimate.GeneratedPhysBones += component.onePieceEnableTwoHandedGrabbing
-                ? (component.onePieceUseFrontRootRotationConstraints ? 4 : 2)
-                : 1;
-            if (component.onePieceUseFrontRootRotationConstraints)
-            {
-                if (!component.onePieceEnableTwoHandedGrabbing)
+                var choices = new[]
                 {
-                    estimate.GeneratedPhysBones += 2;
-                }
-                estimate.GeneratedRotationConstraints += 2;
+                    T("制限を超える場合は無効", "Skip if overage increases"),
+                    T("常に有効", "Always enable"),
+                    T("常に無効", "Always disable")
+                };
+                var rect = EditorGUILayout.GetControlRect();
+                EditorGUI.BeginProperty(rect, GUIContent.none, mobileModeProp);
+                EditorGUI.BeginChangeCheck();
+                var next = EditorGUI.Popup(rect, mobileModeProp.enumValueIndex, choices);
+                if (EditorGUI.EndChangeCheck()) mobileModeProp.enumValueIndex = next;
+                EditorGUI.EndProperty();
             }
 
-            estimate.GeneratedPhysBoneColliders += CountGeneratedLegColliders(
-                component.onePieceUseUpperLegColliders,
-                component.onePieceUseLowerLegColliders);
-        }
+            if (isPreviewing || EditorApplication.isPlayingOrWillChangePlaymode ||
+                (!component.enableOnePieceRefine && !component.enableLongCoatRefine)) return;
 
-        private static void AddLongCoatGeneratedDynamics(YMVRoidSkirtRefine component, DynamicsUsageEstimate estimate)
-        {
-            if (component.longCoatUseRotationConstraints)
+            mobileEstimateFoldout = EditorGUILayout.Foldout(mobileEstimateFoldout,
+                T("アバター全体の使用数（推定）", "Estimated avatar totals"), true);
+            if (mobileEstimateFoldout) DrawMobileEstimate();
+
+            var mode = (SkirtRefineMobileMode)mobileModeProp.enumValueIndex;
+            if (mobileEstimate == null)
             {
-                estimate.GeneratedPhysBones += 6;
-                estimate.GeneratedRotationConstraints += 12;
-            }
-            else
-            {
-                estimate.GeneratedPhysBones += 1;
-                if (component.longCoatUseFrontRootRotationConstraints)
+                if (estimateError != null)
                 {
-                    estimate.GeneratedPhysBones += 2;
-                    estimate.GeneratedRotationConstraints += 2;
+                    var action = mode == SkirtRefineMobileMode.Always
+                        ? T("モバイルでも処理を続行します。", "Refinement will run on mobile.")
+                        : T("モバイルでは処理をスキップします。", "Refinement will be skipped on mobile.");
+                    EditorGUILayout.HelpBox(T("使用数を推定できません。", "Estimate unavailable. ") +
+                        action + "\n" + estimateError, MessageType.Warning);
                 }
-            }
-
-            estimate.GeneratedPhysBoneColliders += CountGeneratedLegColliders(
-                component.longCoatUseUpperLegColliders,
-                component.longCoatUseLowerLegColliders);
-        }
-
-        private static int CountGeneratedLegColliders(bool upperLeg, bool lowerLeg)
-        {
-            var count = 0;
-            if (upperLeg) count += 2;
-            if (lowerLeg) count += 2;
-            return count;
-        }
-
-        private static HashSet<VRCPhysBoneCollider> CollectExistingLegPhysBoneColliders(GameObject avatarRoot)
-        {
-            var animator = avatarRoot != null ? avatarRoot.GetComponentInChildren<Animator>(true) : null;
-            var colliders = new HashSet<VRCPhysBoneCollider>();
-            if (animator == null) return colliders;
-
-            AddExistingLegPhysBoneColliders(colliders, animator.GetBoneTransform(HumanBodyBones.LeftUpperLeg));
-            AddExistingLegPhysBoneColliders(colliders, animator.GetBoneTransform(HumanBodyBones.RightUpperLeg));
-            AddExistingLegPhysBoneColliders(colliders, animator.GetBoneTransform(HumanBodyBones.LeftLowerLeg));
-            AddExistingLegPhysBoneColliders(colliders, animator.GetBoneTransform(HumanBodyBones.RightLowerLeg));
-            return colliders;
-        }
-
-        private static void AddExistingLegPhysBoneColliders(HashSet<VRCPhysBoneCollider> colliders, Transform leg)
-        {
-            if (colliders == null || leg == null) return;
-
-            foreach (var collider in leg.GetComponentsInChildren<VRCPhysBoneCollider>(true))
-            {
-                if (collider == null) continue;
-                if (collider.name.StartsWith("YM_VRoidSkirtRefine_", StringComparison.Ordinal)) continue;
-                colliders.Add(collider);
-            }
-        }
-
-        private bool TryGetVqtKeepListStatus(
-            YMVRoidSkirtRefine component,
-            GameObject avatarRoot,
-            DynamicsUsageEstimate estimate,
-            out string message)
-        {
-            message = null;
-            if (!TryFindVqtAvatarConverterSettings(avatarRoot, out var settings))
-            {
-                message = T(
-                    "VRCQuestToolsが見つかりません。 このオプションは動作しません。",
-                    "VRCQuestTools was not found. This option will not run.");
-                return false;
-            }
-
-            GetEstimatedVqtKeepListRemovals(
-                component,
-                avatarRoot,
-                out var removedPhysBones,
-                out var removedColliders);
-            var keepPhysBones = CountObjectArrayFieldExcludingComponents(settings, "physBonesToKeep", removedPhysBones);
-            var keepColliders = CountObjectArrayFieldExcludingComponents(settings, "physBoneCollidersToKeep", removedColliders);
-            var totalPhysBones = keepPhysBones + estimate.GeneratedPhysBones;
-            var totalColliders = keepColliders + estimate.GeneratedPhysBoneColliders;
-            if (totalPhysBones > QuestPhysBoneComponentLimit || totalColliders > QuestPhysBoneColliderLimit)
-            {
-                message = T(
-                    "制限数を超えています。 このオプションは動作しません。",
-                    "The limit is exceeded. This option will not run.");
-                return false;
-            }
-
-            return true;
-        }
-
-        private static void GetEstimatedVqtKeepListRemovals(
-            YMVRoidSkirtRefine component,
-            GameObject avatarRoot,
-            out HashSet<Component> removedPhysBones,
-            out HashSet<Component> removedColliders)
-        {
-            removedPhysBones = new HashSet<Component>();
-            removedColliders = new HashSet<Component>();
-            if (component == null) return;
-
-            var onePieceMatchesLongCoat = component.enableOnePieceRefine && component.onePieceMatchLongCoat;
-            var longCoatMatchesOnePiece = component.enableLongCoatRefine && component.longCoatMatchOnePiece;
-            if ((onePieceMatchesLongCoat && longCoatMatchesOnePiece)
-                || (onePieceMatchesLongCoat && !component.enableLongCoatRefine)
-                || (longCoatMatchesOnePiece && !component.enableOnePieceRefine))
-            {
                 return;
             }
 
-            foreach (var physBone in CollectSkirtRelatedSourcePhysBones(
-                         component,
-                         component.enableOnePieceRefine,
-                         component.enableLongCoatRefine))
+            if (mode == SkirtRefineMobileMode.Never)
             {
-                if (physBone != null) removedPhysBones.Add(physBone);
+                EditorGUILayout.HelpBox(T("モバイルでは処理をスキップします。", "Refinement is disabled on mobile."), MessageType.Info);
+                return;
             }
 
-            var buildsOnePiece = component.enableOnePieceRefine && !onePieceMatchesLongCoat;
-            var buildsLongCoat = component.enableLongCoatRefine && !longCoatMatchesOnePiece;
-            if (!buildsOnePiece && !buildsLongCoat) return;
-
-            foreach (var collider in CollectExistingLegPhysBoneColliders(avatarRoot))
-            {
-                if (collider != null) removedColliders.Add(collider);
-            }
+            var skip = mode == SkirtRefineMobileMode.Auto && mobileEstimate.Any(m => m.Worsened);
+            var reasons = mobileEstimate.Where(m => skip ? m.Worsened : m.Exceeded).Select(m => m.Name);
+            var names = string.Join(", ", reasons);
+            if (names.Length == 0) return;
+            EditorGUILayout.HelpBox(skip
+                ? T($"{names} が上限を超え、適用前より増えるため、モバイルでは処理をスキップする見込みです。",
+                    $"Refinement would exceed or worsen mobile limits for {names} and will likely be skipped.")
+                : T($"{names} が上限を超えます。モバイルでも処理は続行します。",
+                    $"{names} exceeds the mobile limit. Refinement will still run."), MessageType.Warning);
         }
 
-        private static bool TryFindVqtAvatarConverterSettings(GameObject avatarRoot, out Component settings)
+        private void DrawMobileEstimate()
         {
-            settings = null;
-            if (avatarRoot == null) return false;
-            foreach (var component in avatarRoot.GetComponents<Component>())
+            using var indent = new EditorGUI.IndentLevelScope();
+            using (new EditorGUILayout.HorizontalScope())
             {
-                if (component == null) continue;
-                if (component.GetType().FullName != "KRT.VRCQuestTools.Components.AvatarConverterSettings") continue;
-                settings = component;
-                return true;
+                EditorGUILayout.LabelField(T("適用前 → 適用後 / モバイル上限", "Before → After / Mobile limit"),
+                    EditorStyles.miniLabel, GUILayout.MinWidth(0));
+                if (GUILayout.Button(T("再計算", "Refresh"), EditorStyles.miniButton, GUILayout.Width(64)))
+                    ScheduleEstimate();
             }
 
-            return false;
-        }
-
-        private static int CountObjectArrayField(Component component, string fieldName)
-        {
-            if (component == null) return 0;
-            var field = component.GetType().GetField(fieldName);
-            return field != null && field.GetValue(component) is Array array
-                ? array.Cast<object>().OfType<Component>().Count(c => c != null)
-                : 0;
-        }
-
-        private static int CountObjectArrayFieldExcludingComponents(
-            Component component,
-            string fieldName,
-            HashSet<Component> excludedComponents)
-        {
-            if (component == null) return 0;
-            var field = component.GetType().GetField(fieldName);
-            if (field == null || !(field.GetValue(component) is Array array)) return 0;
-
-            var count = 0;
-            foreach (var item in array)
+            if (mobileEstimate == null)
             {
-                if (!(item is Component itemComponent) || itemComponent == null) continue;
-                if (excludedComponents != null && excludedComponents.Contains(itemComponent)) continue;
-                count++;
+                if (estimateError == null) EditorGUILayout.LabelField(T("計算中…", "Calculating…"));
+                return;
             }
 
-            return count;
+            foreach (var metric in mobileEstimate)
+                EditorGUILayout.LabelField(metric.Name, $"{metric.Before} → {metric.After} / {metric.Limit}",
+                    metric.Exceeded ? EditorStyles.boldLabel : EditorStyles.label);
         }
 
         private void DrawOnePieceSection(bool isPreviewing)

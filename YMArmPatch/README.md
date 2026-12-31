@@ -78,6 +78,17 @@ VRM 0.0 用プリセットは親指の初期角度が異なります。
 `VRChat Constraints` と `Unity Constraints` を選べます。  
 VRChat 用途では `VRChat Constraints` を推奨します。
 
+### NDMF VRM Exporter との連携
+
+NDMF VRM Exporter で VRM 1.0 を書き出すときは、腕の補正を自動で VRM 用に切り替えます。Arm Patch 側の追加設定は不要です。
+
+- NDMF Console から VRM を出力するときは、`VRM Export Description` が無効でも切り替わります。
+- `VRM Export Description` を有効にして VRChat 用ビルド中に VRM も出力するときは、書き出し後に VRChat 用の構成へ戻します。
+- 通常の VRChat ビルドと Arm Patch の `Preview` は従来の動作を維持します。
+
+VRM では手首のひねりを Roll Constraint で前腕に伝えます。`Skip LowerArm` が有効な場合は、補助ボーンで前腕自体のひねりも伝えます。`Elbow Roll Offset` は手首側ほど弱くなります。
+Aim は VRM が扱える XYZ 各軸の正負 6 方向のうち最も近い方向に合わせます。ボーンの軸が大きく傾いたモデルや複数の軸を同時に回す姿勢では、VRChat と見え方が異なる場合があります。
+
 ### Build Order
 
 Modular Avatar の前後どちらで処理するかを選べます。

@@ -12,6 +12,7 @@ using YoridoriModifiers.Core.Editor;
 
 namespace YoridoriModifiers.ArmPatch
 {
+    [RunsOnPlatforms(WellKnownPlatforms.VRChatAvatar30, ArmPatchVrmExport.Platform)]
     public sealed class ArmPatchNdmfPlugin : Plugin<ArmPatchNdmfPlugin>
     {
         private const string ToolName = "YM Arm Patch";
@@ -45,6 +46,18 @@ namespace YoridoriModifiers.ArmPatch
                         RemovePatchComponentsBeforeAO(ctx);
                     });
                 });
+
+            if (ArmPatchVrmExport.Installed)
+            {
+                InPhase(BuildPhase.Optimizing)
+                    .AfterPlugin("com.anatawa12.avatar-optimizer")
+                    .BeforePlugin(ArmPatchVrmExport.Platform)
+                    .Run("Prepare YM Arm Patch for VRM export", ArmPatchVrmExport.Prepare);
+
+                InPhase(BuildPhase.Optimizing)
+                    .AfterPlugin(ArmPatchVrmExport.Platform)
+                    .Run("Restore YM Arm Patch after VRM export", ArmPatchVrmExport.Finish);
+            }
         }
 
         private static void ApplyFix(BuildContext ctx, PatchBuildOrder currentPassOrder)
@@ -74,7 +87,7 @@ namespace YoridoriModifiers.ArmPatch
 
             if (settings.enableShoulderFix)
             {
-                BuildShoulderFix(animator, settings, replaceMap);
+                BuildShoulderFix(animator, settings, replaceMap, ctx);
             }
 
             if (settings.enableForearmFix)
@@ -171,7 +184,8 @@ namespace YoridoriModifiers.ArmPatch
         private static void BuildShoulderFix(
             Animator animator,
             AggregatedSettings settings,
-            Dictionary<Transform, Transform> replaceMap)
+            Dictionary<Transform, Transform> replaceMap,
+            BuildContext context = null)
         {
             BuildShoulderSide(
                 "L",
@@ -184,7 +198,8 @@ namespace YoridoriModifiers.ArmPatch
                 settings.upperArmTwistWeight,
                 settings.constraintMode,
                 settings.verboseLog,
-                replaceMap
+                replaceMap,
+                context
             );
 
             BuildShoulderSide(
@@ -198,7 +213,8 @@ namespace YoridoriModifiers.ArmPatch
                 settings.upperArmTwistWeight,
                 settings.constraintMode,
                 settings.verboseLog,
-                replaceMap
+                replaceMap,
+                context
             );
         }
 
@@ -213,7 +229,8 @@ namespace YoridoriModifiers.ArmPatch
             float twistWeight,
             ConstraintMode constraintMode,
             bool verboseLog,
-            Dictionary<Transform, Transform> replaceMap)
+            Dictionary<Transform, Transform> replaceMap,
+            BuildContext context)
         {
             if (originalShoulder == null || originalUpperArm == null || originalLowerArm == null)
             {
@@ -252,6 +269,7 @@ namespace YoridoriModifiers.ArmPatch
                 AddUnityUpperArmTwistConstraint(upperArmDef, originalUpperArm, twistAxis, twistWeight);
             }
 
+            context?.GetState<ArmPatchVrmExport>().TrackAim(upperArmAim);
             replaceMap[originalShoulder] = shoulderDef;
             replaceMap[originalUpperArm] = upperArmDef;
 
@@ -390,6 +408,9 @@ namespace YoridoriModifiers.ArmPatch
                 }
 
                 replaceMap[originalLowerArm] = forearmDef;
+                if (originalHand != null)
+                    context?.GetState<ArmPatchVrmExport>().TrackForearm(originalLowerArm, originalHand,
+                        forearmTwistExtractor, null, new[] { forearmDef }, forearmTwistAxis, 0f);
 
                 if (verboseLog && originalHand != null)
                 {
@@ -477,6 +498,8 @@ namespace YoridoriModifiers.ArmPatch
                     elbowScale,
                     wristScale);
                 ApplyElbowRollOffsetToTwistBones(twistBones, forearmTwistAxis, elbowRollOffset);
+                context?.GetState<ArmPatchVrmExport>().TrackForearm(originalLowerArm, originalHand,
+                    forearmTwistExtractor, preferElbowShape ? twistParent : null, twistBones, forearmTwistAxis, elbowRollOffset);
 
                 if (verboseLog)
                 {
@@ -929,7 +952,7 @@ namespace YoridoriModifiers.ArmPatch
             constraint.locked = true;
         }
 
-        private static Axis GetUnityRotationAxis(TwistAxis axis)
+        internal static Axis GetUnityRotationAxis(TwistAxis axis)
         {
             switch (axis)
             {
@@ -940,7 +963,7 @@ namespace YoridoriModifiers.ArmPatch
             }
         }
 
-        private static Vector3 ToAxisVector(TwistAxis axis)
+        internal static Vector3 ToAxisVector(TwistAxis axis)
         {
             switch (axis)
             {

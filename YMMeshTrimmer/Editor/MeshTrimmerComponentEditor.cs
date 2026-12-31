@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using nadena.dev.ndmf;
+using nadena.dev.ndmf.animator;
+using nadena.dev.ndmf.fluent;
 using YoridoriModifiers.Core.Editor;
 
 [assembly: ExportsPlugin(typeof(YoridoriModifiers.MeshTrimmer.MeshTrimmerNdmfPlugin))]
@@ -33,6 +36,7 @@ public class MeshTrimmerComponentEditor : Editor
         public SkinnedMeshRenderer previewRenderer;
         public Mesh previewMesh;
         public Material[] previewMaterials;
+        public int[] materialRemap;
     }
 
     private class TexturePreviewState
@@ -734,12 +738,14 @@ public class MeshTrimmerComponentEditor : Editor
             working.name = r.originalSharedMesh.name + " (YM Mesh Trimmer Working)";
             working.hideFlags = HideFlags.HideAndDontSave;
             r.previewRenderer.sharedMesh = working;
+            r.previewMesh = working;
             r.previewRenderer.sharedMaterials = r.originalSharedMaterials;
             r.renderer.enabled = false;
             r.renderer.forceRenderingOff = true;
         }
 
         var usageRestore = new List<(MeshTrimmerComponent.RendererSubMeshRef usage, SkinnedMeshRenderer original)>();
+        Dictionary<SkinnedMeshRenderer, int[]> remaps;
         try
         {
             foreach (var target in trimmer.targets)
@@ -753,7 +759,7 @@ public class MeshTrimmerComponentEditor : Editor
                 }
             }
 
-            MeshTrimProcessor.ApplyTrim(trimmer, false);
+            remaps = MeshTrimProcessor.ApplyTrimWithMaterialRemap(trimmer, false);
         }
         finally
         {
@@ -766,6 +772,8 @@ public class MeshTrimmerComponentEditor : Editor
         {
             var r = kv.Value;
             if (r.previewRenderer == null) continue;
+            remaps.TryGetValue(r.previewRenderer, out r.materialRemap);
+            if (r.previewMesh != r.previewRenderer.sharedMesh) UnityEngine.Object.DestroyImmediate(r.previewMesh);
             r.previewMesh = r.previewRenderer.sharedMesh;
             if (r.previewMesh == null) continue;
 
@@ -782,7 +790,8 @@ public class MeshTrimmerComponentEditor : Editor
     private static void ApplyPreviewMaterials(RendererPreviewState state)
     {
         if (state?.previewRenderer == null) return;
-        state.previewRenderer.sharedMaterials = state.previewMaterials ?? state.originalSharedMaterials;
+        state.previewRenderer.sharedMaterials = MeshTrimProcessor.RemapMaterials(
+            state.previewMaterials ?? state.originalSharedMaterials, state.materialRemap);
     }
 
     private static void EnsurePreviewRenderer(RendererPreviewState r)
@@ -894,19 +903,22 @@ public class MeshTrimmerComponentEditor : Editor
                 textureFillExecCount++;
             }
 
-            if (r.previewMaterials != null)
-            {
-                foreach (var old in r.previewMaterials)
-                {
-                    if (old != null) UnityEngine.Object.DestroyImmediate(old);
-                }
-            }
-
+            DestroyPreviewMaterials(r);
             r.previewMaterials = mats;
-            r.previewRenderer.sharedMaterials = mats;
+            ApplyPreviewMaterials(r);
         }
     }
 
+    private static void DestroyPreviewMaterials(RendererPreviewState state)
+    {
+        if (state.previewMaterials == null) return;
+        for (int i = 0; i < state.previewMaterials.Length; i++)
+        {
+            var material = state.previewMaterials[i];
+            if (material != null && material != state.originalSharedMaterials[i])
+                UnityEngine.Object.DestroyImmediate(material);
+        }
+    }
 
     private static Shader FindToonStandardShaderForPreview()
     {
@@ -957,13 +969,7 @@ public class MeshTrimmerComponentEditor : Editor
                 r.renderer.forceRenderingOff = r.originalForceRenderingOff;
             }
             if (r.previewMesh != null) UnityEngine.Object.DestroyImmediate(r.previewMesh);
-            if (r.previewMaterials != null)
-            {
-                foreach (var pm in r.previewMaterials)
-                {
-                    if (pm != null) UnityEngine.Object.DestroyImmediate(pm);
-                }
-            }
+            DestroyPreviewMaterials(r);
             if (r.previewObject != null) UnityEngine.Object.DestroyImmediate(r.previewObject);
         }
         if (state.previewRoot != null) UnityEngine.Object.DestroyImmediate(state.previewRoot);
@@ -1238,38 +1244,58 @@ public class MeshTrimmerNdmfPlugin : Plugin<MeshTrimmerNdmfPlugin>
             .BeforePlugin("jp.yoridrill.ym-mtoon-to-liltoon")
             .BeforePlugin("com.github.kurotu.vrc-quest-tools");
 
-        sequence.Run("Run YM Mesh Trimmer", context =>
+        sequence.WithRequiredExtension(typeof(AnimatorServicesContext), scoped =>
+            scoped.Run("Run YM Mesh Trimmer", Execute));
+    }
+
+    private static void Execute(BuildContext context)
+    {
+        var avatarRoot = context.AvatarRootObject;
+        if (avatarRoot == null) return;
+        var trimmers = avatarRoot.GetComponentsInChildren<MeshTrimmerComponent>(true);
+        MeshTrimmerComponentEditor.ClearAllPreviews();
+        var selected = SelectPreferredTrimmerForCurrentBuildTarget(trimmers, avatarRoot);
+        if (selected != null)
         {
-            var avatarRoot = context.AvatarRootObject;
-            if (avatarRoot == null) return;
-            var trimmers = avatarRoot.GetComponentsInChildren<MeshTrimmerComponent>(true);
-            MeshTrimmerComponentEditor.ClearAllPreviews();
-            var selected = SelectPreferredTrimmerForCurrentBuildTarget(trimmers, avatarRoot);
-            bool executedForCurrentPlatform = false;
-            foreach (var trimmer in trimmers)
+            ErrorReport.WithContextObject(selected, () =>
             {
-                if (trimmer == null || !IsEnabledForCurrentBuildTarget(trimmer, avatarRoot)) continue;
-                if (trimmer != selected || executedForCurrentPlatform)
+                MeshTrimmerComponentEditor.EnsureAutoDetectedTargets(selected, false);
+                var remaps = MeshTrimProcessor.ApplyTrimWithMaterialRemap(selected, true, context);
+                TexturePostProcessProcessor.ApplyBuildTimeReplacement(selected, context, remaps);
+                var animator = context.Extension<AnimatorServicesContext>();
+                foreach (var pair in remaps)
                 {
-                    continue;
+                    var path = animator.ObjectPathRemapper.GetVirtualPathForObject(pair.Key.gameObject);
+                    RemapMaterialCurves(animator.AnimationIndex, path, pair.Value);
                 }
+            });
+        }
 
-                ErrorReport.WithContextObject(trimmer, () =>
-                {
-                    MeshTrimmerComponentEditor.EnsureAutoDetectedTargets(trimmer, false);
-                    MeshTrimProcessor.ApplyTrim(trimmer, true, context);
-                    TexturePostProcessProcessor.ApplyBuildTimeReplacement(trimmer, context);
-                });
-                executedForCurrentPlatform = true;
-            }
+        // Remove all trimmer components from the generated avatar object to avoid AAO/VRChat validation warnings.
+        foreach (var trimmer in trimmers)
+        {
+            if (trimmer != null) UnityEngine.Object.DestroyImmediate(trimmer);
+        }
+    }
 
-            // Remove all trimmer components from the generated avatar object to avoid AAO/VRChat validation warnings.
-            foreach (var trimmer in trimmers)
+    private static void RemapMaterialCurves(AnimationIndex animations, string path, int[] remap)
+    {
+        var type = typeof(SkinnedMeshRenderer);
+        foreach (var clip in animations.GetClipsForObjectPath(path).ToArray())
+        {
+            // Slots only move down. Visit them in order so a move never overwrites an unread curve.
+            for (int slot = 0; slot < remap.Length; slot++)
             {
-                if (trimmer == null) continue;
-                UnityEngine.Object.DestroyImmediate(trimmer);
+                int destination = remap[slot];
+                if (destination == slot) continue;
+                string property = $"m_Materials.Array.data[{slot}]";
+                var curve = clip.GetObjectCurve(path, type, property);
+                if (curve == null) continue;
+                clip.SetObjectCurve(path, type, property, null);
+                if (destination >= 0)
+                    clip.SetObjectCurve(path, type, $"m_Materials.Array.data[{destination}]", curve);
             }
-        });
+        }
     }
 
     private static MeshTrimmerComponent SelectPreferredTrimmerForCurrentBuildTarget(

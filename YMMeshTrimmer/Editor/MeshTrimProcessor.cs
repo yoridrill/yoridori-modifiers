@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using nadena.dev.ndmf;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -107,7 +108,15 @@ public static class MeshTrimProcessor
 
     public static void ApplyTrim(MeshTrimmerComponent trimmer, bool preserveBlendShapes, BuildContext context = null)
     {
-        if (trimmer == null) return;
+        ApplyTrimWithMaterialRemap(trimmer, preserveBlendShapes, context);
+    }
+
+    // Only changed renderers have a map. Each original slot maps to its new index or -1.
+    internal static Dictionary<SkinnedMeshRenderer, int[]> ApplyTrimWithMaterialRemap(
+        MeshTrimmerComponent trimmer, bool preserveBlendShapes, BuildContext context = null)
+    {
+        var materialRemaps = new Dictionary<SkinnedMeshRenderer, int[]>();
+        if (trimmer == null) return materialRemaps;
 
         Dictionary<Texture2D, AlphaMaskProcessor.AlphaMaskData> maskCache = new Dictionary<Texture2D, AlphaMaskProcessor.AlphaMaskData>();
         Dictionary<SkinnedMeshRenderer, Dictionary<int, SubMeshTask>> tasksByRenderer = new Dictionary<SkinnedMeshRenderer, Dictionary<int, SubMeshTask>>();
@@ -164,11 +173,13 @@ public static class MeshTrimProcessor
             $"TaskRenderers={tasksByRenderer.Count}, PreSubdivideEnabledTargetCount={preSubdivideEnabledTargetCount}, TrimAlgorithm={trimmer.trimAlgorithm}");
         foreach (var kv in tasksByRenderer)
         {
-            ProcessRenderer(kv.Key, kv.Value, trimmer, preserveBlendShapes, context);
+            var remap = ProcessRenderer(kv.Key, kv.Value, trimmer, preserveBlendShapes, context);
+            if (remap != null) materialRemaps.Add(kv.Key, remap);
         }
+        return materialRemaps;
     }
 
-    private static void ProcessRenderer(
+    private static int[] ProcessRenderer(
         SkinnedMeshRenderer renderer,
         Dictionary<int, SubMeshTask> tasks,
         MeshTrimmerComponent trimmer,
@@ -179,7 +190,7 @@ public static class MeshTrimProcessor
         Mesh src = renderer.sharedMesh;
         if (src == null)
         {
-            return;
+            return null;
         }
 
         var vertices = new List<Vector3>(src.vertices);
@@ -209,9 +220,10 @@ public static class MeshTrimProcessor
         if (!hasUv)
         {
             LogUtility.Warning(ToolName, "Trim", $"UV missing. Renderer skipped: {renderer.name}");
-            return;
+            return null;
         }
 
+        var materials = renderer.sharedMaterials;
         int baseVertexCount = vertices.Count;
         List<int>[] newSubMeshIndices = new List<int>[src.subMeshCount];
 
@@ -260,7 +272,7 @@ public static class MeshTrimProcessor
                 hasBoneWeights,
                 vertexSources,
                 newSubMeshIndices[sub],
-                renderer.sharedMaterials != null && sub < renderer.sharedMaterials.Length && renderer.sharedMaterials[sub] != null ? renderer.sharedMaterials[sub].name : string.Empty);
+                sub < materials.Length && materials[sub] != null ? materials[sub].name : string.Empty);
 
             stats.addedVertices = vertices.Count - baseVertexCount;
             baseVertexCount = vertices.Count;
@@ -282,11 +294,33 @@ public static class MeshTrimProcessor
                 $"TrianglesAfterTrim={stats.outputTriangles}");
         }
 
+        int keptCount = newSubMeshIndices.Count(indices => indices.Count > 0);
+        int[] remap = null;
+        if (keptCount != src.subMeshCount)
+        {
+            // Unity draws any extra materials on the final submesh.
+            remap = new int[Math.Max(materials.Length, src.subMeshCount)];
+            int nextSlot = 0;
+            for (int slot = 0; slot < remap.Length; slot++)
+            {
+                int sub = Math.Min(slot, src.subMeshCount - 1);
+                remap[slot] = newSubMeshIndices[sub].Count > 0 ? nextSlot++ : -1;
+            }
+            renderer.sharedMaterials = RemapMaterials(materials, remap);
+        }
+
+        if (keptCount == 0)
+        {
+            // Exporters skip renderers without a mesh. Keep the object and its children intact.
+            renderer.sharedMesh = null;
+            return remap;
+        }
+
         Mesh dst = new Mesh
         {
             name = src.name + "_YMMeshTrimmerTrimmed",
             indexFormat = vertices.Count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16,
-            subMeshCount = src.subMeshCount,
+            subMeshCount = keptCount,
             bindposes = src.bindposes
         };
 
@@ -302,7 +336,8 @@ public static class MeshTrimProcessor
 
         for (int sub = 0; sub < src.subMeshCount; sub++)
         {
-            dst.SetTriangles(newSubMeshIndices[sub], sub, true);
+            if (newSubMeshIndices[sub].Count == 0) continue;
+            dst.SetTriangles(newSubMeshIndices[sub], remap == null ? sub : remap[sub], true);
         }
 
         float[] savedBlendShapeWeights = SaveBlendShapeWeights(renderer, src);
@@ -314,6 +349,12 @@ public static class MeshTrimProcessor
         context?.AssetSaver.SaveAsset(dst);
         renderer.sharedMesh = dst;
         RestoreBlendShapeWeights(renderer, dst, savedBlendShapeNames, savedBlendShapeWeights);
+        return remap;
+    }
+
+    internal static Material[] RemapMaterials(Material[] materials, int[] remap)
+    {
+        return remap == null ? materials : materials.Where((_, slot) => remap[slot] >= 0).ToArray();
     }
 
     private static void ApplyDerivedMeshSettings(MeshTrimmerComponent trimmer)

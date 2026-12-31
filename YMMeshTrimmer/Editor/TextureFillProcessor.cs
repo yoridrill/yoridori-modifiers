@@ -14,6 +14,12 @@ public static class TexturePostProcessProcessor
 
     public static void ApplyBuildTimeReplacement(MeshTrimmerComponent trimmer, BuildContext context = null)
     {
+        ApplyBuildTimeReplacement(trimmer, context, null);
+    }
+
+    internal static void ApplyBuildTimeReplacement(MeshTrimmerComponent trimmer, BuildContext context,
+        Dictionary<SkinnedMeshRenderer, int[]> materialRemaps)
+    {
         if (trimmer == null)
         {
             return;
@@ -31,19 +37,6 @@ public static class TexturePostProcessProcessor
                 continue;
             }
 
-            if (!processedTextureCache.TryGetValue(target.mainTexture, out Texture2D processedTexture))
-            {
-                if (!TryCreateProcessedTexture(target.mainTexture, target.texturePostProcessMode, target.fillColor, trimmer, out processedTexture))
-                {
-                    continue;
-                }
-
-                NdmfObjectRegistry.RegisterReplacement(target.mainTexture, processedTexture);
-                YMTextureRegistry.Register(processedTexture, target.mainTexture,
-                    YMTextureUsage.ColorWithAlpha, ToolName);
-                processedTextureCache[target.mainTexture] = processedTexture;
-            }
-
             foreach (var usage in target.usages)
             {
                 if (usage == null || usage.renderer == null)
@@ -51,16 +44,34 @@ public static class TexturePostProcessProcessor
                     continue;
                 }
 
+                int slot = usage.subMeshIndex;
+                if (materialRemaps != null && materialRemaps.TryGetValue(usage.renderer, out var remap))
+                {
+                    if (slot < 0 || slot >= remap.Length) continue;
+                    slot = remap[slot];
+                }
+
                 Material[] sharedMaterials = usage.renderer.sharedMaterials;
-                if (usage.subMeshIndex < 0 || usage.subMeshIndex >= sharedMaterials.Length)
+                if (slot < 0 || slot >= sharedMaterials.Length)
                 {
                     continue;
                 }
 
-                var currentMaterial = sharedMaterials[usage.subMeshIndex];
+                var currentMaterial = sharedMaterials[slot];
                 if (currentMaterial == null)
                 {
                     continue;
+                }
+
+                if (!processedTextureCache.TryGetValue(target.mainTexture, out Texture2D processedTexture))
+                {
+                    if (!TryCreateProcessedTexture(target.mainTexture, target.texturePostProcessMode, target.fillColor, trimmer, out processedTexture))
+                        break;
+
+                    NdmfObjectRegistry.RegisterReplacement(target.mainTexture, processedTexture);
+                    YMTextureRegistry.Register(processedTexture, target.mainTexture,
+                        YMTextureUsage.ColorWithAlpha, ToolName);
+                    processedTextureCache[target.mainTexture] = processedTexture;
                 }
 
                 int key = HashMaterialKey(currentMaterial, processedTexture);
@@ -83,9 +94,9 @@ public static class TexturePostProcessProcessor
                     materialCache[key] = replacement;
                 }
 
-                if (sharedMaterials[usage.subMeshIndex] != replacement)
+                if (sharedMaterials[slot] != replacement)
                 {
-                    sharedMaterials[usage.subMeshIndex] = replacement;
+                    sharedMaterials[slot] = replacement;
                     usage.renderer.sharedMaterials = sharedMaterials;
                 }
             }
